@@ -71,6 +71,9 @@ h2 { font-size: 17px; line-height: 34px; padding: 0 12px; background: #1b2440; f
   var MINUTES_AHEAD = 60;   // wie weit in die Zukunft
   var REFRESH_SEC = 60;     // wie oft neue Daten geholt werden
   var RADIUS_M = 300;       // damit U- und S-Bahn-Teil beide erfasst werden
+  var HIDE_SOUTH = true;    // Fahrten über die Elbe nach Süden ausblenden (false = alles zeigen)
+  // Stade liegt auf der Karte nicht südlich, die Bahn dorthin fährt aber über Harburg
+  var SOUTH_NAMES = /\b(stade|buxtehude|neugraben|fischbek|neu wulmstorf|harburg|heimfeld|wilhelmsburg|veddel|kirchdorf|neuwiedenthal|hausbruch)\b/i;
   // -----------------------------------
 
   var HOST = 'https://api.transitous.org';
@@ -150,6 +153,12 @@ h2 { font-size: 17px; line-height: 34px; padding: 0 12px; background: #1b2440; f
     });
   }
 
+  function goesSouth(dest, end) {
+    if (SOUTH_NAMES.test(dest) || (end && SOUTH_NAMES.test(end.name))) { return true; }
+    // Endhaltestelle südlich der Elbbrücken (Bergedorf im Osten zählt nicht dazu)
+    return !!(end && end.lat > 53 && end.lat < 53.531 && end.lon < 10.12);
+  }
+
   function convert(stop, times) {
     var named = times.filter(function (t) { return stop.match.test(t.place.name); });
     if (named.length) { times = named; }
@@ -160,6 +169,7 @@ h2 { font-size: 17px; line-height: 34px; padding: 0 12px; background: #1b2440; f
       if (isNaN(real)) { return; }
       var line = (t.displayName || t.routeShortName || '?').replace(/\s+/g, '');
       var dest = (t.headsign || (t.tripTo && t.tripTo.name) || '').replace(/^(Hamburg,\s*|HH[\s-]+)/, '');
+      if (HIDE_SOUTH && goesSouth(dest, t.tripTo)) { return; }
       var key = line + '|' + plan + '|' + dest;
       if (seen[key]) { return; }
       seen[key] = true;
