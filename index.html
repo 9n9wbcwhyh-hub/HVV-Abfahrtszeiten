@@ -7,9 +7,11 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
 <meta name="apple-mobile-web-app-title" content="Abfahrten">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css" integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H" crossorigin="anonymous">
 <!--
   Abfahrtsanzeige für ein altes iPhone (iOS 12, deshalb bewusst altes JavaScript).
   Daten: Transitous (https://transitous.org/sources/)
+  Karte: OpenStreetMap (https://www.openstreetmap.org/copyright), Leaflet
   Lizenz: MIT
 -->
 <style>
@@ -37,9 +39,10 @@ h2 { font-size: 17px; line-height: 34px; padding: 0 12px; background: #1b2440; f
 .off .dest { text-decoration: line-through; color: #aab4d0; }
 .off .min { font-size: 15px; color: #ff8080; }
 .msg { padding: 14px 12px; font-size: 15px; line-height: 1.4; color: #aab4d0; }
-#foot { flex: none; display: flex; justify-content: space-between; padding: 0 12px; line-height: 28px;
+#foot { flex: none; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; line-height: 44px;
   font-size: 12px; color: #aab4d0; background: #1b2440; }
 #foot a { color: #aab4d0; }
+#mapBtn { height: 32px; padding: 0 16px; border: 0; border-radius: 6px; background: #3d6bff; color: #fff; font-size: 15px; font-weight: 600; }
 #foot.bad #status { color: #ff8080; font-weight: 600; }
 #clock { color: #fff; font-weight: 700; font-size: 14px; }
 .row { cursor: pointer; -webkit-tap-highlight-color: rgba(255,255,255,.15); }
@@ -58,8 +61,18 @@ h2 { font-size: 17px; line-height: 34px; padding: 0 12px; background: #1b2440; f
 .halt .n { flex: 1; min-width: 0; }
 .halt.skip .n { text-decoration: line-through; color: #aab4d0; }
 .halt.skip .n span { display: inline-block; text-decoration: none; color: #ff8080; font-size: 13px; }
+#tripBody { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+#map { flex: 1 1 0; min-width: 0; min-height: 0; background: #d8dce4; z-index: 0; color: #111; }
+#tripList { flex: 1 1 0; min-width: 0; }
+#trip.overview #tripList { display: none; }
+#trip.nomap #map { display: none; }
+#trip.overview.nomap #tripList { display: block; }
+.halt { cursor: pointer; }
+.veh { width: auto !important; height: auto !important; }
+.veh div { position: absolute; -webkit-transform: translate(-50%, -50%); transform: translate(-50%, -50%); white-space: nowrap;
+  padding: 0 7px; line-height: 24px; border-radius: 12px; border: 2px solid #fff; font-size: 13px; font-weight: 700; box-shadow: 0 1px 5px rgba(0,0,0,.6); }
 @media (orientation: landscape) {
-  #stops { flex-direction: row; }
+  #stops, #tripBody { flex-direction: row; }
   .stop + .stop { border-top: 0; border-left: 2px solid #37415f; }
 }
 </style>
@@ -70,14 +83,19 @@ h2 { font-size: 17px; line-height: 34px; padding: 0 12px; background: #1b2440; f
   <div id="foot">
     <span id="status">Lade …</span>
     <span id="clock"></span>
-    <a href="https://transitous.org/sources/">Daten: Transitous</a>
+    <button id="mapBtn">Karte</button>
+    <a href="https://transitous.org/sources/">Transitous</a>
   </div>
 </div>
 <div id="trip">
   <div id="tripHead"></div>
-  <div id="tripList" class="list"></div>
+  <div id="tripBody">
+    <div id="map"></div>
+    <div id="tripList" class="list"></div>
+  </div>
 </div>
 
+<script async src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" crossorigin="anonymous"></script>
 <script>
 (function () {
   'use strict';
@@ -90,9 +108,14 @@ h2 { font-size: 17px; line-height: 34px; padding: 0 12px; background: #1b2440; f
   ];
   var MINUTES_AHEAD = 60;   // wie weit in die Zukunft
   var REFRESH_SEC = 60;     // wie oft neue Daten geholt werden
-  var TRIP_CLOSE_SEC = 60;  // Haltestellenliste schließt sich nach dieser Zeit ohne Berührung
+  var MAP_TRIPS = 4;        // so viele nächste Fahrten je Haltestelle zeigt die Übersichtskarte
+  var TRIP_CLOSE_SEC = 120; // Karte und Haltestellenliste schließen sich nach dieser Zeit ohne Berührung
   var RADIUS_M = 300;       // damit U- und S-Bahn-Teil beide erfasst werden
   var HIDE_SOUTH = true;    // Fahrten über die Elbe nach Süden ausblenden (false = alles zeigen)
+  var HIDE = [               // einzelne Linien mit bestimmtem Ziel ausblenden
+    { line: 'U4', dest: /elbbr(ü|ue)cken/i },
+    { line: '130', dest: /elbbr(ü|ue)cken/i }
+  ];
   // Stade liegt auf der Karte nicht südlich, die Bahn dorthin fährt aber über Harburg
   var SOUTH_NAMES = /\b(stade|buxtehude|neugraben|fischbek|neu wulmstorf|harburg|heimfeld|wilhelmsburg|veddel|kirchdorf|neuwiedenthal|hausbruch)\b/i;
   // -----------------------------------
@@ -174,6 +197,10 @@ h2 { font-size: 17px; line-height: 34px; padding: 0 12px; background: #1b2440; f
     });
   }
 
+  function isHidden(line, dest) {
+    return HIDE.some(function (h) { return h.line === line && h.dest.test(dest); });
+  }
+
   function goesSouth(dest, end) {
     if (SOUTH_NAMES.test(dest) || (end && SOUTH_NAMES.test(end.name))) { return true; }
     // Endhaltestelle südlich der Elbbrücken (Bergedorf im Osten zählt nicht dazu)
@@ -191,6 +218,7 @@ h2 { font-size: 17px; line-height: 34px; padding: 0 12px; background: #1b2440; f
       var line = (t.displayName || t.routeShortName || '?').replace(/\s+/g, '');
       var dest = (t.headsign || (t.tripTo && t.tripTo.name) || '').replace(/^(Hamburg,\s*|HH[\s-]+)/, '');
       if (HIDE_SOUTH && goesSouth(dest, t.tripTo)) { return; }
+      if (isHidden(line, dest)) { return; }
       var key = line + '|' + plan + '|' + dest;
       if (seen[key]) { return; }
       seen[key] = true;
@@ -221,63 +249,200 @@ h2 { font-size: 17px; line-height: 34px; padding: 0 12px; background: #1b2440; f
     return badge;
   }
 
-  // ---------- Haltestellen einer Fahrt ----------
-  var tripRequest = 0, closeTimer = null;
+  // ---------- Karte und Haltestellen einer Fahrt ----------
+  var viewId = 0, closeTimer = null, moveTimer = null;
+  var map = null, layer = null, vehicles = [], tripCache = {};
 
   function keepOpen() {
     clearTimeout(closeTimer);
-    closeTimer = setTimeout(closeTrip, TRIP_CLOSE_SEC * 1000);
+    closeTimer = setTimeout(closeView, TRIP_CLOSE_SEC * 1000);
   }
-  function closeTrip() {
-    tripRequest++;
+  function closeView() {
+    viewId++;
     clearTimeout(closeTimer);
+    clearInterval(moveTimer);
+    if (layer) { layer.clearLayers(); }
+    vehicles = [];
     $('trip').className = '';
+  }
+  function openView(cls, badge, title) {
+    closeView();
+    var head = $('tripHead');
+    head.textContent = '';
+    if (badge) { head.appendChild(badge); }
+    head.appendChild(el('div', 'dest', title));
+    var close = el('button', '', 'Schließen');
+    close.id = 'close';
+    close.addEventListener('click', closeView);
+    head.appendChild(close);
+    $('tripList').textContent = '';
+    $('trip').className = 'open ' + cls + (window.L ? '' : ' nomap');
+    if (window.L) { prepareMap(); }
+    moveTimer = setInterval(moveVehicles, 1000);
+    keepOpen();
+    return viewId;
   }
   function tripMessage(text) {
     $('tripList').textContent = '';
     $('tripList').appendChild(el('div', 'msg', text));
   }
 
-  function openTrip(stop, d) {
-    var request = ++tripRequest, head = $('tripHead');
-    head.textContent = '';
-    head.appendChild(lineBadge(d));
-    head.appendChild(el('div', 'dest', d.dest));
-    var close = el('button', '', 'Schließen');
-    close.id = 'close';
-    close.addEventListener('click', closeTrip);
-    head.appendChild(close);
-    tripMessage('Lade Haltestellen …');
-    $('trip').className = 'open';
-    keepOpen();
-    if (!d.tripId) { return tripMessage('Für diese Fahrt gibt es keine Haltestellenliste.'); }
-    getJson('/api/' + apiVersions[0] + '/trip?tripId=' + encodeURIComponent(d.tripId) +
-      '&detailedLegs=false&language=de', function (err, data) {
-      if (request !== tripRequest) { return; } // inzwischen geschlossen oder andere Fahrt gewählt
-      var halts = [];
-      ((data && data.legs) || []).forEach(function (leg) {
-        if (leg.tripId) { halts = halts.concat([leg.from], leg.intermediateStops || [], [leg.to]); }
-      });
-      if (err || !halts.length) {
-        return tripMessage('Haltestellen nicht abrufbar' + (err ? ' (' + err.status + ')' : '') + '. Bitte noch einmal versuchen.');
-      }
-      showHalts(stop, d, halts);
+  function prepareMap() {
+    if (!map) {
+      map = L.map('map', { zoomControl: true, maxZoom: 18, minZoom: 9 });
+      map.attributionControl.setPrefix(false);
+      L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 18,
+        attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' }).addTo(map);
+      layer = L.layerGroup().addTo(map);
+    }
+    map.invalidateSize();
+    map.fitBounds([[53.505, 9.95], [53.565, 10.07]], { animate: false }); // Hafen bis Innenstadt
+    STOPS.forEach(function (s) {
+      L.circleMarker([s.lat, s.lon], { radius: 9, color: '#0b1020', weight: 4, fillColor: '#fff', fillOpacity: 1 })
+        .bindPopup(el('b', '', s.title)).addTo(layer);
     });
   }
 
-  function showHalts(stop, d, halts) {
-    var start = -1, i;
-    for (i = 0; i < halts.length && start < 0; i++) {
-      if (d.stopId && halts[i].stopId === d.stopId) { start = i; }
+  function cleanName(n) { return n.replace(/^Hamburg,\s*/, ''); }
+
+  // Google-Polyline entpacken
+  function decode(g) {
+    var out = [], i = 0, v = [0, 0], f = Math.pow(10, g.precision || 6), str = g.points || '';
+    while (i < str.length) {
+      for (var k = 0; k < 2; k++) {
+        var shift = 1, res = 0, b;
+        do { b = str.charCodeAt(i++) - 63; res += (b & 31) * shift; shift *= 32; } while (b >= 32);
+        v[k] += res % 2 ? -(res + 1) / 2 : res / 2;
+      }
+      out.push([v[0] / f, v[1] / f]);
     }
-    for (i = 0; i < halts.length && start < 0; i++) {
-      if (stop.match.test(halts[i].name)) { start = i; }
+    return out;
+  }
+
+  // Lädt Haltestellen, Zeiten und Linienverlauf einer Fahrt
+  function getTrip(d, cb) {
+    var hit = tripCache[d.tripId];
+    if (hit && Date.now() - hit.at < 60000) { return cb(null, hit); }
+    if (!d.tripId) { return cb({ status: 'keine Fahrtnummer' }); }
+    getJson('/api/' + apiVersions[0] + '/trip?tripId=' + encodeURIComponent(d.tripId) + '&language=de', function (err, data) {
+      var halts = [], path = [];
+      ((data && data.legs) || []).forEach(function (leg) {
+        if (!leg.tripId) { return; }
+        halts = halts.concat([leg.from], leg.intermediateStops || [], [leg.to]);
+        if (leg.legGeometry) { path = path.concat(decode(leg.legGeometry)); }
+      });
+      if (err || !halts.length) { return cb(err || { status: 'keine Daten' }); }
+      if (path.length < 2) { path = halts.map(function (h) { return [h.lat, h.lon]; }); }
+      var from = 0;
+      halts.forEach(function (h) { // nächstgelegener Punkt auf der Linie
+        var best = Infinity;
+        h.at = from;
+        for (var i = from; i < path.length; i++) {
+          var m = meters(h.lat, h.lon, path[i][0], path[i][1]);
+          if (m < best) { best = m; h.at = i; }
+        }
+        from = h.at;
+        h.arr = Date.parse(h.arrival || h.departure);
+        h.dep = Date.parse(h.departure || h.arrival);
+      });
+      var trip = { at: Date.now(), halts: halts, path: path };
+      Object.keys(tripCache).forEach(function (k) { if (Date.now() - tripCache[k].at > 60000) { delete tripCache[k]; } });
+      tripCache[d.tripId] = trip;
+      cb(null, trip);
+    });
+  }
+
+  function startIndex(stop, d, halts) {
+    var i;
+    for (i = 0; i < halts.length; i++) { if (d.stopId && halts[i].stopId === d.stopId) { return i; } }
+    for (i = 0; i < halts.length; i++) { if (stop.match.test(halts[i].name)) { return i; } }
+    return 0;
+  }
+
+  // Position aus den Abfahrts- und Ankunftszeiten geschätzt, kein GPS
+  function position(trip, now) {
+    var h = trip.halts, p = trip.path;
+    if (now <= h[0].dep) { return p[h[0].at]; }
+    for (var i = 0; i < h.length - 1; i++) {
+      if (now <= h[i].dep) { return p[h[i].at]; }
+      if (now < h[i + 1].arr) {
+        var a = h[i].at, b = h[i + 1].at, total = 0, k;
+        for (k = a; k < b; k++) { total += meters(p[k][0], p[k][1], p[k + 1][0], p[k + 1][1]); }
+        var left = total * (now - h[i].dep) / (h[i + 1].arr - h[i].dep);
+        for (k = a; k < b; k++) {
+          var len = meters(p[k][0], p[k][1], p[k + 1][0], p[k + 1][1]);
+          if (left <= len && len > 0) {
+            return [p[k][0] + (p[k + 1][0] - p[k][0]) * left / len, p[k][1] + (p[k + 1][1] - p[k][1]) * left / len];
+          }
+          left -= len;
+        }
+        return p[b];
+      }
     }
+    return p[h[h.length - 1].at];
+  }
+
+  function addVehicle(d, trip, onTap) {
+    var tag = el('div', '', d.line), bg = lineColor(d);
+    tag.style.background = bg;
+    tag.style.color = textOn(bg);
+    var m = L.marker(position(trip, Date.now()), { icon: L.divIcon({ className: 'veh', html: tag.outerHTML }), zIndexOffset: 1000 });
+    if (onTap) { m.on('click', onTap); }
+    m.addTo(layer);
+    vehicles.push({ marker: m, trip: trip });
+  }
+  function moveVehicles() {
+    vehicles.forEach(function (v) { v.marker.setLatLng(position(v.trip, Date.now())); });
+  }
+
+  function openTrip(stop, d) {
+    var id = openView('', lineBadge(d), d.dest);
+    tripMessage('Lade Haltestellen …');
+    getTrip(d, function (err, trip) {
+      if (id !== viewId) { return; } // inzwischen geschlossen oder andere Fahrt gewählt
+      if (err) { return tripMessage('Haltestellen nicht abrufbar (' + err.status + '). Bitte noch einmal versuchen.'); }
+      var start = startIndex(stop, d, trip.halts), marks = [];
+      if (map) {
+        var color = lineColor(d), ahead = trip.path.slice(trip.halts[start].at);
+        L.polyline(trip.path, { color: color, weight: 4, opacity: 0.35 }).addTo(layer);
+        L.polyline(ahead, { color: color, weight: 6, opacity: 0.95 }).addTo(layer);
+        trip.halts.slice(start).forEach(function (h) {
+          var label = el('div');
+          label.appendChild(el('b', '', cleanName(h.name)));
+          label.appendChild(el('div', '', isNaN(h.arr) ? '' : hhmm(h.arr) + ' Uhr'));
+          marks.push(L.circleMarker([h.lat, h.lon], { radius: 7, color: color, weight: 3, fillColor: '#fff', fillOpacity: 1 })
+            .bindPopup(label).addTo(layer));
+        });
+        if (!d.off) { addVehicle(d, trip); }
+        if (ahead.length > 1) { map.fitBounds(ahead, { padding: [25, 25], maxZoom: 15, animate: false }); }
+      }
+      showHalts(d, trip.halts.slice(start), marks);
+    });
+  }
+
+  function openOverview() {
+    var id = openView('overview', null, 'Nächste Bahnen und Busse'), seen = {}, now = Date.now();
+    if (!map) { return tripMessage('Die Karte konnte nicht geladen werden. Bitte die Seite neu starten.'); }
+    STOPS.forEach(function (s) {
+      (s.deps || []).filter(function (d) { return !d.off && d.real > now; }).slice(0, MAP_TRIPS).forEach(function (d) {
+        if (seen[d.tripId]) { return; }
+        seen[d.tripId] = true;
+        getTrip(d, function (err, trip) {
+          if (err || id !== viewId) { return; }
+          var open = function () { openTrip(s, d); };
+          L.polyline(trip.path, { color: lineColor(d), weight: 5, opacity: 0.6 }).on('click', open).addTo(layer);
+          addVehicle(d, trip, open);
+        });
+      });
+    });
+  }
+
+  function showHalts(d, halts, marks) {
     var list = $('tripList'), color = lineColor(d);
     list.textContent = '';
-    halts.slice(Math.max(start, 0)).forEach(function (h, idx) {
+    halts.forEach(function (h, idx) {
       var plan = Date.parse((idx ? h.scheduledArrival : h.scheduledDeparture) || h.scheduledDeparture || h.scheduledArrival);
-      var real = Date.parse((idx ? h.arrival : h.departure) || h.departure || h.arrival);
+      var real = idx ? h.arr : h.dep;
       if (isNaN(plan)) { plan = real; }
       var skipped = h.cancelled || d.off;
       var e = el('div', 'halt' + (skipped ? ' skip' : ''));
@@ -287,14 +452,20 @@ h2 { font-size: 17px; line-height: 34px; padding: 0 12px; background: #1b2440; f
       e.appendChild(time);
       var bar = el('div', 'bar'); bar.style.background = color; e.appendChild(bar);
       var dot = el('div', 'dot'); dot.style.borderColor = color; e.appendChild(dot);
-      var name = el('div', 'n', h.name.replace(/^Hamburg,\s*/, ''));
+      var name = el('div', 'n', cleanName(h.name));
       if (skipped) { name.appendChild(document.createTextNode(' ')); name.appendChild(el('span', '', 'entfällt')); }
       e.appendChild(name);
+      if (marks[idx]) {
+        e.addEventListener('click', function () {
+          map.setView([h.lat, h.lon], 15);
+          marks[idx].openPopup();
+        });
+      }
       list.appendChild(e);
     });
     list.scrollTop = 0;
   }
-  // ----------------------------------------------
+  // --------------------------------------------------------
 
   function row(stop, d, now) {
     var r = el('div', 'row' + (d.off ? ' off' : d.live ? ' live' : ''));
@@ -355,7 +526,8 @@ h2 { font-size: 17px; line-height: 34px; padding: 0 12px; background: #1b2440; f
   function touchEnd() { setTimeout(function () { touching = false; }, 400); }
   document.addEventListener('touchend', touchEnd, false);
   document.addEventListener('touchcancel', touchEnd, false);
-  $('trip').addEventListener('touchstart', keepOpen, false);
+  $('trip').addEventListener('touchstart', keepOpen, true);
+  $('mapBtn').addEventListener('click', openOverview);
   $('tripList').addEventListener('scroll', keepOpen, false);
 
   function refresh() { STOPS.forEach(function (s) { load(s, render); }); }
