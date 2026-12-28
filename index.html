@@ -42,6 +42,22 @@ h2 { font-size: 17px; line-height: 34px; padding: 0 12px; background: #1b2440; f
 #foot a { color: #aab4d0; }
 #foot.bad #status { color: #ff8080; font-weight: 600; }
 #clock { color: #fff; font-weight: 700; font-size: 14px; }
+.row { cursor: pointer; -webkit-tap-highlight-color: rgba(255,255,255,.15); }
+#trip { position: fixed; top: 0; right: 0; bottom: 0; left: 0; background: #0b1020; display: none; flex-direction: column; }
+#trip.open { display: flex; }
+#tripHead { flex: none; display: flex; align-items: center; background: #1b2440; padding: 8px 0 8px 12px; }
+#tripHead .dest { flex: 1; min-width: 0; padding: 0 10px; }
+#close { flex: none; height: 44px; padding: 0 16px; border: 0; background: none; color: #fff; font-size: 16px; font-weight: 600; }
+.halt { display: flex; align-items: center; min-height: 44px; padding: 6px 12px; position: relative; font-size: 17px; }
+.halt .t { flex: none; width: 88px; font-variant-numeric: tabular-nums; color: #aab4d0; font-size: 15px; }
+.halt .dot { flex: none; width: 14px; height: 14px; border-radius: 7px; margin-right: 14px; background: #fff; border: 3px solid; position: relative; z-index: 1; }
+.halt .bar { position: absolute; left: 105px; width: 4px; top: 0; bottom: 0; }
+.halt:first-child .bar { top: 50%; }
+.halt:last-child .bar { bottom: 50%; }
+.halt:first-child .n, .halt:last-child .n { font-weight: 700; }
+.halt .n { flex: 1; min-width: 0; }
+.halt.skip .n { text-decoration: line-through; color: #aab4d0; }
+.halt.skip .n span { display: inline-block; text-decoration: none; color: #ff8080; font-size: 13px; }
 @media (orientation: landscape) {
   #stops { flex-direction: row; }
   .stop + .stop { border-top: 0; border-left: 2px solid #37415f; }
@@ -57,6 +73,10 @@ h2 { font-size: 17px; line-height: 34px; padding: 0 12px; background: #1b2440; f
     <a href="https://transitous.org/sources/">Daten: Transitous</a>
   </div>
 </div>
+<div id="trip">
+  <div id="tripHead"></div>
+  <div id="tripList" class="list"></div>
+</div>
 
 <script>
 (function () {
@@ -70,6 +90,7 @@ h2 { font-size: 17px; line-height: 34px; padding: 0 12px; background: #1b2440; f
   ];
   var MINUTES_AHEAD = 60;   // wie weit in die Zukunft
   var REFRESH_SEC = 60;     // wie oft neue Daten geholt werden
+  var TRIP_CLOSE_SEC = 60;  // Haltestellenliste schließt sich nach dieser Zeit ohne Berührung
   var RADIUS_M = 300;       // damit U- und S-Bahn-Teil beide erfasst werden
   var HIDE_SOUTH = true;    // Fahrten über die Elbe nach Süden ausblenden (false = alles zeigen)
   // Stade liegt auf der Karte nicht südlich, die Bahn dorthin fährt aber über Harburg
@@ -175,7 +196,7 @@ h2 { font-size: 17px; line-height: 34px; padding: 0 12px; background: #1b2440; f
       seen[key] = true;
       out.push({ line: line, dest: dest, plan: plan, real: real, live: t.realTime,
         off: t.cancelled || t.tripCancelled, track: t.place.track || t.place.scheduledTrack,
-        mode: t.mode, color: t.routeColor });
+        tripId: t.tripId, stopId: t.place.stopId, mode: t.mode, color: t.routeColor });
     });
     out.sort(function (a, b) { return a.real - b.real; });
     return out;
@@ -191,14 +212,94 @@ h2 { font-size: 17px; line-height: 34px; padding: 0 12px; background: #1b2440; f
     return ((n >> 16) * 299 + ((n >> 8) & 255) * 587 + (n & 255) * 114) / 1000 > 150 ? '#000' : '#fff';
   }
 
-  function row(d, now) {
-    var r = el('div', 'row' + (d.off ? ' off' : d.live ? ' live' : ''));
+  function lineBadge(d) {
     var badge = el('div', 'line', d.line);
     var bg = lineColor(d);
     badge.style.background = bg;
     badge.style.color = textOn(bg);
     if (d.line.length > 4) { badge.style.fontSize = '12px'; }
-    r.appendChild(badge);
+    return badge;
+  }
+
+  // ---------- Haltestellen einer Fahrt ----------
+  var tripRequest = 0, closeTimer = null;
+
+  function keepOpen() {
+    clearTimeout(closeTimer);
+    closeTimer = setTimeout(closeTrip, TRIP_CLOSE_SEC * 1000);
+  }
+  function closeTrip() {
+    tripRequest++;
+    clearTimeout(closeTimer);
+    $('trip').className = '';
+  }
+  function tripMessage(text) {
+    $('tripList').textContent = '';
+    $('tripList').appendChild(el('div', 'msg', text));
+  }
+
+  function openTrip(stop, d) {
+    var request = ++tripRequest, head = $('tripHead');
+    head.textContent = '';
+    head.appendChild(lineBadge(d));
+    head.appendChild(el('div', 'dest', d.dest));
+    var close = el('button', '', 'Schließen');
+    close.id = 'close';
+    close.addEventListener('click', closeTrip);
+    head.appendChild(close);
+    tripMessage('Lade Haltestellen …');
+    $('trip').className = 'open';
+    keepOpen();
+    if (!d.tripId) { return tripMessage('Für diese Fahrt gibt es keine Haltestellenliste.'); }
+    getJson('/api/' + apiVersions[0] + '/trip?tripId=' + encodeURIComponent(d.tripId) +
+      '&detailedLegs=false&language=de', function (err, data) {
+      if (request !== tripRequest) { return; } // inzwischen geschlossen oder andere Fahrt gewählt
+      var halts = [];
+      ((data && data.legs) || []).forEach(function (leg) {
+        if (leg.tripId) { halts = halts.concat([leg.from], leg.intermediateStops || [], [leg.to]); }
+      });
+      if (err || !halts.length) {
+        return tripMessage('Haltestellen nicht abrufbar' + (err ? ' (' + err.status + ')' : '') + '. Bitte noch einmal versuchen.');
+      }
+      showHalts(stop, d, halts);
+    });
+  }
+
+  function showHalts(stop, d, halts) {
+    var start = -1, i;
+    for (i = 0; i < halts.length && start < 0; i++) {
+      if (d.stopId && halts[i].stopId === d.stopId) { start = i; }
+    }
+    for (i = 0; i < halts.length && start < 0; i++) {
+      if (stop.match.test(halts[i].name)) { start = i; }
+    }
+    var list = $('tripList'), color = lineColor(d);
+    list.textContent = '';
+    halts.slice(Math.max(start, 0)).forEach(function (h, idx) {
+      var plan = Date.parse((idx ? h.scheduledArrival : h.scheduledDeparture) || h.scheduledDeparture || h.scheduledArrival);
+      var real = Date.parse((idx ? h.arrival : h.departure) || h.departure || h.arrival);
+      if (isNaN(plan)) { plan = real; }
+      var skipped = h.cancelled || d.off;
+      var e = el('div', 'halt' + (skipped ? ' skip' : ''));
+      var time = el('div', 't', isNaN(plan) ? '' : hhmm(plan));
+      var delay = Math.round((real - plan) / 60000);
+      if (delay && !skipped) { time.appendChild(el('span', 'late', ' ' + (delay > 0 ? '+' : '−') + Math.abs(delay))); }
+      e.appendChild(time);
+      var bar = el('div', 'bar'); bar.style.background = color; e.appendChild(bar);
+      var dot = el('div', 'dot'); dot.style.borderColor = color; e.appendChild(dot);
+      var name = el('div', 'n', h.name.replace(/^Hamburg,\s*/, ''));
+      if (skipped) { name.appendChild(document.createTextNode(' ')); name.appendChild(el('span', '', 'entfällt')); }
+      e.appendChild(name);
+      list.appendChild(e);
+    });
+    list.scrollTop = 0;
+  }
+  // ----------------------------------------------
+
+  function row(stop, d, now) {
+    var r = el('div', 'row' + (d.off ? ' off' : d.live ? ' live' : ''));
+    r.addEventListener('click', function () { openTrip(stop, d); });
+    r.appendChild(lineBadge(d));
 
     var mid = el('div', 'mid');
     mid.appendChild(el('div', 'dest', d.dest));
@@ -216,7 +317,9 @@ h2 { font-size: 17px; line-height: 34px; padding: 0 12px; background: #1b2440; f
     return r;
   }
 
+  var touching = false; // während eines Tipps nicht neu zeichnen, sonst geht er verloren
   function render() {
+    if (touching) { return; }
     var now = Date.now(), oldest = Infinity, error = null;
     STOPS.forEach(function (s) {
       var list = s.listEl, top = list.scrollTop;
@@ -228,7 +331,7 @@ h2 { font-size: 17px; line-height: 34px; padding: 0 12px; background: #1b2440; f
         return;
       }
       var open = s.deps.filter(function (d) { return d.real > now - 30000; });
-      open.forEach(function (d) { list.appendChild(row(d, now)); });
+      open.forEach(function (d) { list.appendChild(row(s, d, now)); });
       if (!open.length) {
         list.appendChild(el('div', 'msg', s.error ? 'Daten veraltet, keine Verbindung.' :
           'Keine Abfahrten in den nächsten ' + MINUTES_AHEAD + ' Minuten.'));
@@ -247,6 +350,13 @@ h2 { font-size: 17px; line-height: 34px; padding: 0 12px; background: #1b2440; f
     box.appendChild(s.listEl);
     $('stops').appendChild(box);
   });
+
+  document.addEventListener('touchstart', function () { touching = true; }, false);
+  function touchEnd() { setTimeout(function () { touching = false; }, 400); }
+  document.addEventListener('touchend', touchEnd, false);
+  document.addEventListener('touchcancel', touchEnd, false);
+  $('trip').addEventListener('touchstart', keepOpen, false);
+  $('tripList').addEventListener('scroll', keepOpen, false);
 
   function refresh() { STOPS.forEach(function (s) { load(s, render); }); }
   render();
