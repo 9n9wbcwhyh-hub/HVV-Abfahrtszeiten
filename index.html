@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>Abfahrten</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Abfahrten">
+<!--
+  Abfahrtsanzeige für ein altes iPhone (iOS 12, deshalb bewusst altes JavaScript).
+  Daten: Transitous (https://transitous.org/sources/)
+  Lizenz: MIT
+-->
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; overflow: hidden; background: #0b1020; color: #fff;
+  font-family: -apple-system, "Helvetica Neue", Arial, sans-serif; -webkit-text-size-adjust: 100%; }
+#app { display: flex; flex-direction: column; height: 100%; }
+#stops { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+.stop { flex: 1 1 0; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+.stop + .stop { border-top: 2px solid #37415f; }
+h2 { font-size: 17px; line-height: 34px; padding: 0 12px; background: #1b2440; flex: none;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.list { flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+.row { display: flex; align-items: center; height: 50px; padding: 0 12px; border-bottom: 1px solid #1e2742; }
+.line { flex: none; width: 44px; height: 27px; line-height: 27px; border-radius: 5px; text-align: center;
+  font-weight: 700; font-size: 16px; overflow: hidden; }
+.mid { flex: 1; min-width: 0; padding: 0 10px; }
+.dest { font-size: 17px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sub { font-size: 13px; color: #aab4d0; margin-top: 1px; white-space: nowrap; }
+.late { color: #ffb454; font-weight: 600; }
+.min { flex: none; font-size: 22px; font-weight: 700; text-align: right; font-variant-numeric: tabular-nums; }
+.min small { font-size: 13px; font-weight: 400; color: #aab4d0; }
+.live .min { color: #6fe39b; }
+.live .min small { color: #6fe39b; }
+.off .dest { text-decoration: line-through; color: #aab4d0; }
+.off .min { font-size: 15px; color: #ff8080; }
+.msg { padding: 14px 12px; font-size: 15px; line-height: 1.4; color: #aab4d0; }
+#foot { flex: none; display: flex; justify-content: space-between; padding: 0 12px; line-height: 28px;
+  font-size: 12px; color: #aab4d0; background: #1b2440; }
+#foot a { color: #aab4d0; }
+#foot.bad #status { color: #ff8080; font-weight: 600; }
+#clock { color: #fff; font-weight: 700; font-size: 14px; }
+@media (orientation: landscape) {
+  #stops { flex-direction: row; }
+  .stop + .stop { border-top: 0; border-left: 2px solid #37415f; }
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="stops"></div>
+  <div id="foot">
+    <span id="status">Lade …</span>
+    <span id="clock"></span>
+    <a href="https://transitous.org/sources/">Daten: Transitous</a>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  // ---------- Einstellungen ----------
+  var STOPS = [
+    // lat/lon sind nur ungefähr; die genaue Lage wird beim Start gesucht
+    { title: 'HafenCity Universität', search: 'HafenCity Universität', match: /hafencity[\s-]*univ/i, lat: 53.5403, lon: 10.0080 },
+    { title: 'Elbbrücken', search: 'Elbbrücken', match: /elbbr(ü|ue)cken/i, lat: 53.5347, lon: 10.0244 }
+  ];
+  var MINUTES_AHEAD = 60;   // wie weit in die Zukunft
+  var REFRESH_SEC = 60;     // wie oft neue Daten geholt werden
+  var RADIUS_M = 300;       // damit U- und S-Bahn-Teil beide erfasst werden
+  // -----------------------------------
+
+  var HOST = 'https://api.transitous.org';
+  var COLORS = { U1: '#0072bc', U2: '#e2001a', U3: '#ffde00', U4: '#009a93', S1: '#31962b', S2: '#b41439',
+    S3: '#622181', S5: '#0089bb', S7: '#a5672f' };
+  var MODE_COLORS = { SUBWAY: '#0072bc', SUBURBAN: '#31962b', BUS: '#c4161c', FERRY: '#009ddc' };
+  var apiVersions = ['v6', 'v5'];
+
+  function $(id) { return document.getElementById(id); }
+  function pad(n) { return (n < 10 ? '0' : '') + n; }
+  function hhmm(ms) { var d = new Date(ms); return pad(d.getHours()) + ':' + pad(d.getMinutes()); }
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) { e.className = cls; }
+    if (text != null) { e.textContent = text; }
+    return e;
+  }
+
+  function getJson(path, cb) {
+    var x = new XMLHttpRequest(), done = false;
+    function finish(err, data) { if (!done) { done = true; cb(err, data); } }
+    x.open('GET', HOST + path);
+    x.timeout = 20000;
+    x.onload = function () {
+      if (x.status !== 200) { return finish({ status: x.status }); }
+      var data;
+      try { data = JSON.parse(x.responseText); } catch (e) { return finish({ status: 'Antwort unlesbar' }); }
+      finish(null, data);
+    };
+    x.onerror = function () { finish({ status: 'keine Verbindung' }); };
+    x.ontimeout = function () { finish({ status: 'Zeitüberschreitung' }); };
+    x.send();
+  }
+
+  function meters(aLat, aLon, bLat, bLon) {
+    var dy = (aLat - bLat) * 111200;
+    var dx = (aLon - bLon) * 111200 * Math.cos(aLat * Math.PI / 180);
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  // Genaue Lage der Haltestelle suchen; gelingt das nicht, bleiben die Näherungswerte
+  function locate(stop, cb) {
+    if (stop.located) { return cb(); }
+    getJson('/api/v1/geocode?type=STOP&language=de&place=' + stop.lat + ',' + stop.lon +
+      '&text=' + encodeURIComponent(stop.search + ' Hamburg'), function (err, list) {
+      if (!err && list && list.length) {
+        for (var i = 0; i < list.length; i++) {
+          if (stop.match.test(list[i].name) && meters(stop.lat, stop.lon, list[i].lat, list[i].lon) < 1500) {
+            stop.lat = list[i].lat; stop.lon = list[i].lon; stop.located = true;
+            break;
+          }
+        }
+      }
+      cb();
+    });
+  }
+
+  function load(stop, done) {
+    locate(stop, function () {
+      var version = apiVersions[0];
+      getJson('/api/' + version + '/stoptimes?center=' + stop.lat + ',' + stop.lon +
+        '&radius=' + RADIUS_M + '&exactRadius=true&n=1&window=' + MINUTES_AHEAD * 60 +
+        '&language=de&withAlerts=false', function (err, data) {
+        if (err && err.status === 404 && (apiVersions[0] !== version || apiVersions.length > 1)) {
+          if (apiVersions[0] === version) { apiVersions.shift(); }
+          return load(stop, done);
+        }
+        if (err || !data || !data.stopTimes) {
+          stop.error = (err && err.status) || 'keine Daten';
+        } else {
+          stop.error = null;
+          stop.updated = Date.now();
+          stop.deps = convert(stop, data.stopTimes);
+        }
+        done();
+      });
+    });
+  }
+
+  function convert(stop, times) {
+    var named = times.filter(function (t) { return stop.match.test(t.place.name); });
+    if (named.length) { times = named; }
+    var seen = {}, out = [];
+    times.forEach(function (t) {
+      var plan = Date.parse(t.place.scheduledDeparture || t.place.departure);
+      var real = Date.parse(t.place.departure || t.place.scheduledDeparture);
+      if (isNaN(real)) { return; }
+      var line = (t.displayName || t.routeShortName || '?').replace(/\s+/g, '');
+      var dest = (t.headsign || (t.tripTo && t.tripTo.name) || '').replace(/^(Hamburg,\s*|HH[\s-]+)/, '');
+      var key = line + '|' + plan + '|' + dest;
+      if (seen[key]) { return; }
+      seen[key] = true;
+      out.push({ line: line, dest: dest, plan: plan, real: real, live: t.realTime,
+        off: t.cancelled || t.tripCancelled, track: t.place.track || t.place.scheduledTrack,
+        mode: t.mode, color: t.routeColor });
+    });
+    out.sort(function (a, b) { return a.real - b.real; });
+    return out;
+  }
+
+  function lineColor(d) {
+    if (COLORS[d.line]) { return COLORS[d.line]; }
+    if (/^[0-9a-f]{6}$/i.test(d.color || '')) { return '#' + d.color; }
+    return MODE_COLORS[d.mode] || '#4a5678';
+  }
+  function textOn(hex) {
+    var n = parseInt(hex.slice(1), 16);
+    return ((n >> 16) * 299 + ((n >> 8) & 255) * 587 + (n & 255) * 114) / 1000 > 150 ? '#000' : '#fff';
+  }
+
+  function row(d, now) {
+    var r = el('div', 'row' + (d.off ? ' off' : d.live ? ' live' : ''));
+    var badge = el('div', 'line', d.line);
+    var bg = lineColor(d);
+    badge.style.background = bg;
+    badge.style.color = textOn(bg);
+    if (d.line.length > 4) { badge.style.fontSize = '12px'; }
+    r.appendChild(badge);
+
+    var mid = el('div', 'mid');
+    mid.appendChild(el('div', 'dest', d.dest));
+    var sub = el('div', 'sub', hhmm(d.plan));
+    var delay = Math.round((d.real - d.plan) / 60000);
+    if (delay && !d.off) { sub.appendChild(el('span', 'late', ' ' + (delay > 0 ? '+' : '−') + Math.abs(delay))); }
+    if (d.track) { sub.appendChild(document.createTextNode(' · Gleis/Steig ' + d.track)); }
+    mid.appendChild(sub);
+    r.appendChild(mid);
+
+    var m = Math.floor((d.real - now) / 60000);
+    var min = el('div', 'min', d.off ? 'fällt aus' : m < 1 ? 'jetzt' : String(m));
+    if (!d.off && m >= 1) { min.appendChild(el('small', '', ' min')); }
+    r.appendChild(min);
+    return r;
+  }
+
+  function render() {
+    var now = Date.now(), oldest = Infinity, error = null;
+    STOPS.forEach(function (s) {
+      var list = s.listEl, top = list.scrollTop;
+      list.textContent = '';
+      if (s.error) { error = s.error; }
+      oldest = Math.min(oldest, s.updated || 0);
+      if (!s.deps) {
+        list.appendChild(el('div', 'msg', s.error ? 'Keine Daten (' + s.error + '). Neuer Versuch folgt automatisch.' : 'Lade …'));
+        return;
+      }
+      var open = s.deps.filter(function (d) { return d.real > now - 30000; });
+      open.forEach(function (d) { list.appendChild(row(d, now)); });
+      if (!open.length) {
+        list.appendChild(el('div', 'msg', s.error ? 'Daten veraltet, keine Verbindung.' :
+          'Keine Abfahrten in den nächsten ' + MINUTES_AHEAD + ' Minuten.'));
+      }
+      list.scrollTop = top;
+    });
+    $('clock').textContent = hhmm(now);
+    $('foot').className = error ? 'bad' : '';
+    $('status').textContent = (error ? 'Störung · ' : '') + (oldest > 0 ? 'Stand ' + hhmm(oldest) : error ? 'keine Daten' : 'Lade …');
+  }
+
+  STOPS.forEach(function (s) {
+    var box = el('div', 'stop');
+    box.appendChild(el('h2', '', s.title));
+    s.listEl = el('div', 'list');
+    box.appendChild(s.listEl);
+    $('stops').appendChild(box);
+  });
+
+  function refresh() { STOPS.forEach(function (s) { load(s, render); }); }
+  render();
+  refresh();
+  setInterval(refresh, REFRESH_SEC * 1000);
+  setInterval(render, 5000);
+})();
+</script>
+</body>
+</html>
